@@ -523,15 +523,19 @@ class AgentRayPPOTrainer(RayPPOTrainer):
                     print(f"{'='*80}\n")
 
                     with marked_timer("reward", timing_raw, color="yellow"):
+                        future_reward = None
+
                         # compute reward model score
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
                             reward_tensor = self.rm_wg.compute_rm_score(batch)
                             batch = batch.union(reward_tensor)
 
-                        # Only compute rewards if they don't already exist from agent_loop
-                        need_compute_reward = (has_rm_scores and not has_trm_scores) or (not has_rm_scores)
-                        
-                        if need_compute_reward:
+                        if has_rm_scores and has_trm_scores:
+                            print("[Trainer] Using pre-computed rewards from agent_loop")
+                            reward_tensor = batch.batch["rm_scores"]
+                            tool_reward_tensor = batch.batch["trm_scores"]
+                            reward_extra_infos_dict = {}
+                        else:
                             print(f"[Trainer] Computing rewards (rm_scores exists: {has_rm_scores}, trm_scores exists: {has_trm_scores})")
                             if self.config.reward_model.launch_reward_fn_async:
                                 # Use compute_reward_async (creates new process each time, memory friendly)
@@ -540,9 +544,6 @@ class AgentRayPPOTrainer(RayPPOTrainer):
                                 )
                             else:
                                 reward_tensor, tool_reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
-                        else:
-                            print(f"[Trainer] ✓ Skipping reward computation - using pre-computed rewards from agent_loop")
-                            future_reward = None
 
                     # recompute old_log_probs
                     with marked_timer("old_log_prob", timing_raw, color="blue"):
@@ -580,19 +581,10 @@ class AgentRayPPOTrainer(RayPPOTrainer):
 
                     print(f"[Trainer] Starting advantage computation...")
                     with marked_timer("adv", timing_raw, color="brown"):
-                        # we combine with rule-based rm
-                        reward_extra_infos_dict: dict[str, list]
-                        if self.config.reward_model.launch_reward_fn_async:
-                            if future_reward is not None:
-                                print(f"[Trainer] Waiting for async reward computation...")
-                                reward_tensor, tool_reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
-                                print(f"[Trainer] Got reward results")
-                            else:
-                                print(f"[Trainer] Using pre-computed rewards directly from batch")
-                                reward_tensor = batch.batch["rm_scores"]
-                                tool_reward_tensor = batch.batch.get("trm_scores", torch.zeros_like(reward_tensor))
-                                # Create reward_extra_infos_dict from batch non_tensor_batch
-                                reward_extra_infos_dict = {}
+                        if future_reward is not None:
+                            print("[Trainer] Waiting for async reward computation...")
+                            reward_tensor, tool_reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+                            print("[Trainer] Got reward results")
                         batch.batch["token_level_scores"] = reward_tensor
                         batch.batch["tool_reward_tensor"] = tool_reward_tensor
 
